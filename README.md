@@ -31,8 +31,20 @@ OBS, сущности Home Assistant).
 ## Требования
 
 - Windows 10/11 x64
-- .NET 9 Desktop Runtime (если сборка не self-contained)
-- WebView2 Runtime (в Windows 11 уже есть)
+- .NET 9 Desktop Runtime — [скачать](https://dotnet.microsoft.com/download/dotnet/9.0)
+  (не нужно для self-contained сборки)
+- WebView2 Runtime — на Windows 11 предустановлен вместе с системой, на Windows 10
+  может отсутствовать: [установщик](https://developer.microsoft.com/microsoft-edge/webview2/)
+
+Проверить, есть ли WebView2 Runtime:
+
+```powershell
+Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}' |
+    Select-Object name, pv
+```
+
+Если рантайма нет, приложение не падает: вместо интерфейса показывается заглушка
+с текстом ошибки и путём к `Ui\index.html`.
 
 ## Установка
 
