@@ -4,6 +4,10 @@
 по разным API — Voicemeeter, OBS, Home Assistant, Idler. Каждому контролу
 действие назначается в самом приложении, без правки кода.
 
+> **EN:** Desktop hub for the WORLDE EasyControl.9 MIDI controller — map faders,
+> knobs and buttons to Voicemeeter, OBS, Home Assistant and Idler, and assign
+> every action right in the mirror UI.
+
 ![Интерфейс](docs/screenshot-deck.png)
 
 ## Что умеет
