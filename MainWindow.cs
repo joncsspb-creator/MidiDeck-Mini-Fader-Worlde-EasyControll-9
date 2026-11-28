@@ -55,7 +55,7 @@ public sealed class MainWindow : Window
             if (_state.Dirty) _state.Save();
         };
         _stateTimer.Start();
-        Title = "MidiDeck — MIDI хаб";
+        Title = "MidiDeck Mini — WORLDE EasyControl.9";
         try { Icon = new System.Windows.Media.Imaging.BitmapImage(new Uri("pack://application:,,,/assets/app.ico")); }
         catch { }
         Width = 1520;

@@ -9,6 +9,9 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>MidiDeck</AssemblyName>
     <RootNamespace>MidiDeck</RootNamespace>
+    <Product>MidiDeck Mini</Product>
+    <Description>MIDI-хаб для контроллера WORLDE EasyControl.9: Voicemeeter, OBS, Home Assistant, Idler</Description>
+    <Company>Jon-C</Company>
     <PlatformTarget>x64</PlatformTarget>
     <ApplicationIcon>assets\app.ico</ApplicationIcon>
     <ApplicationManifest>app.manifest</ApplicationManifest>
