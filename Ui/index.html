@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>MidiDeck</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; background: #0c0f14; color: #e8eef7;
+    font-family: "Segoe UI", system-ui, sans-serif; font-size: 14px;
+    display: flex; flex-direction: column; overflow: hidden; user-select: none;
+  }
+  header { display: flex; align-items: center; gap: 16px; padding: 10px 16px; border-bottom: 1px solid #1b2430; background: #0f141c; }
+  .brand { font-size: 20px; font-weight: 600; white-space: nowrap; }
+  .brand span { font-size: 12px; font-weight: 400; color: #6b7a90; margin-left: 10px; }
+  .dev { font-size: 12px; color: #8b98ab; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  nav { margin-left: auto; display: flex; gap: 6px; }
+  nav button { background: #121821; color: #8b98ab; border: 1px solid #222b39; border-radius: 9px; padding: 7px 13px; font: inherit; font-size: 13px; cursor: pointer; white-space: nowrap; }
+  nav button.active { color: #4cc2ff; border-color: #4cc2ff; background: #1c2636; }
+  nav button:disabled { opacity: .45; cursor: default; }
+
+  main { flex: 1; display: flex; gap: 12px; padding: 12px; min-height: 0; }
+  .panel { background: #141a24; border: 1px solid #222b39; border-radius: 16px; }
+  .device { flex: 1; display: flex; flex-direction: column; padding: 12px; min-width: 0; }
+  .panel-h { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; min-width: 0; }
+  .panel-h h2 { margin: 0; font-size: 17px; font-weight: 600; white-space: nowrap; }
+  .panel-h .rate { margin-left: auto; font-size: 12px; color: #6b7a90; white-space: nowrap; }
+  .panel-h .hint { font-size: 12px; color: #4cc2ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .strips { flex: 1; display: grid; grid-template-columns: repeat(9, minmax(0, 1fr)); gap: 6px; min-height: 0; }
+  .strip { position: relative; background: #101620; border: 1px solid #1b2430; border-radius: 12px; display: flex; flex-direction: column; align-items: center; padding: 8px 4px 6px; min-height: 0; min-width: 0; }
+  .strip.assigned { box-shadow: inset 0 3px 0 var(--acc); }
+  .num { font-size: 11px; color: #5d6b80; }
+
+  .knob { width: 46px; height: 46px; border-radius: 50%; background: radial-gradient(circle at 50% 40%, #202b39, #141b25 70%); border: 2px solid #2e3b4d; position: relative; margin: 6px 0 4px; flex: none; cursor: pointer; }
+  .knob:hover { border-color: #4cc2ff; }
+  .knob .ptr { position: absolute; left: 50%; top: 50%; width: 3px; height: 15px; border-radius: 2px; background: #7d8ca3; transform-origin: 50% 100%; transform: translate(-50%, -100%) rotate(-135deg); pointer-events: none; }
+
+  .fader { position: relative; flex: 1; width: 100%; min-height: 50px; cursor: pointer; }
+  .fader .track { position: absolute; left: 50%; top: 6px; bottom: 6px; width: 6px; transform: translateX(-50%); background: #232c3a; border-radius: 3px; pointer-events: none; }
+  .fader .cap { position: absolute; left: 50%; width: min(42px, 84%); height: 14px; bottom: 35%; transform: translate(-50%, 50%); border-radius: 4px; background: #c9d4e3; border: 1px solid #0b0f15; transition: bottom 40ms linear; pointer-events: none; }
+  .fader:hover .track { background: #2e3b4d; }
+
+  .btn { width: 74%; height: 24px; flex: none; margin-top: 8px; border-radius: 6px; background: #182029; border: 2px solid #2a3547; display: flex; align-items: center; justify-content: center; cursor: pointer; }
+  .btn .led { width: 9px; height: 9px; border-radius: 50%; background: #2a3547; pointer-events: none; }
+  .btn.on { background: #12202b; border-color: var(--acc, #4cc2ff); }
+  .btn.on .led { background: var(--acc, #4cc2ff); box-shadow: 0 0 9px var(--acc, #4cc2ff); }
+
+  .label { font-size: 10px; letter-spacing: .06em; color: #8b98ab; margin-top: 6px; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+  .badge { font-size: 9px; color: #5d6b80; margin-top: 2px; text-align: center; min-height: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
+  .transport { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 6px; margin-top: 8px; }
+  .tbtn { height: 32px; border-radius: 8px; background: #182029; border: 1px solid #2a3547; display: flex; align-items: center; justify-content: center; font-size: 12px; letter-spacing: .08em; color: #9fb0c6; cursor: pointer; }
+  .tbtn.on { border-color: #4cc2ff; color: #4cc2ff; }
+  .tbtn.assigned { border-color: #4cc2ff; color: #4cc2ff; }
+  .tbtn.active { border-color: #7ee787; color: #7ee787; box-shadow: 0 0 10px rgba(126,231,135,.25); }
+  .btn.active { border-color: #7ee787; }
+
+  aside.targets { width: clamp(260px, 26vw, 400px); display: flex; flex-direction: column; gap: 8px; overflow-y: auto; }
+  .card { position: relative; background: #141a24; border: 1px solid #1e2836; border-radius: 14px; padding: 10px 12px 10px 18px; }
+  .card::before { content: ""; position: absolute; left: 6px; top: 12px; bottom: 12px; width: 4px; border-radius: 2px; background: var(--acc); }
+  .card h3 { margin: 0; font-size: 14px; font-weight: 600; }
+  .card .sub { font-size: 11px; color: #5d6b80; margin-top: 2px; }
+  .chip { display: inline-block; margin: 6px 6px 0 0; padding: 3px 8px; font-size: 11px; color: var(--acc); background: #0f1723; border: 1px solid var(--acc); border-radius: 7px; }
+
+  footer { height: 36px; flex: none; display: flex; align-items: center; gap: 16px; padding: 0 16px; background: #0f141c; border-top: 1px solid #1b2430; font-size: 12px; color: #7d8ca3; }
+  footer .last { margin-left: auto; color: #4cc2ff; font-variant-numeric: tabular-nums; }
+
+  .overlay { position: fixed; inset: 0; background: rgba(4, 6, 10, .72); display: flex; align-items: center; justify-content: center; z-index: 20; }
+  .overlay.hidden { display: none; }
+  .box { width: min(560px, 92vw); background: #141a24; border: 1px solid #2a3547; border-radius: 16px; padding: 18px 20px 16px; overflow: hidden; }
+  .box h3 { margin: 0 0 14px; font-size: 17px; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; min-width: 0; }
+  .grid label { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: #8b98ab; min-width: 0; }
+  .grid input, .grid select { background: #0f1723; color: #e8eef7; border: 1px solid #2a3547; border-radius: 7px; padding: 8px 10px; font: inherit; font-size: 13px; min-width: 0; width: 100%; max-width: 100%; text-overflow: ellipsis; }
+  .grid input:focus, .grid select:focus { outline: none; border-color: #4cc2ff; }
+  .hint2 { margin-top: 12px; font-size: 12px; color: #5d6b80; min-height: 16px; }
+  .actions { display: flex; gap: 8px; margin-top: 16px; }
+  .actions button { background: #182029; color: #c9d4e3; border: 1px solid #2a3547; border-radius: 8px; padding: 9px 14px; font: inherit; cursor: pointer; }
+  .actions button.primary { background: #12385a; border-color: #4cc2ff; color: #cfe9ff; }
+  .actions button:hover { border-color: #4cc2ff; }
+
+  @media (max-width: 1250px) {
+    .knob { width: 36px; height: 36px; }
+    .knob .ptr { height: 12px; }
+    .label { font-size: 9px; letter-spacing: 0; }
+    .num { font-size: 10px; }
+    .btn { height: 20px; }
+    .panel-h h2 { font-size: 15px; }
+    .panel-h .hint { display: none; }
+    nav button { padding: 6px 10px; font-size: 12px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">MidiDeck <span id="profile">профиль: stream</span></div>
+  <div class="dev" id="devname">устройство не подключено</div>
+  <nav>
+    <button class="active">Микшер</button>
+    <button disabled>Свет</button>
+    <button disabled>Сцены</button>
+    <button disabled>Скрипты</button>
+  </nav>
+</header>
+
+<main>
+  <section class="panel device">
+    <div class="panel-h">
+      <h2>WORLDE EasyControl.9</h2>
+      <span class="hint">клик по контролу — назначить действие</span>
+      <span class="rate" id="rate">0 событий/с</span>
+    </div>
+    <div class="strips" id="strips"></div>
+    <div class="transport" id="transport"></div>
+  </section>
+
+  <aside class="targets" id="targets"></aside>
+</main>
+
+<footer>
+  <span id="status">MIDI: —</span>
+  <span id="ports">автозапуск: —</span>
+  <span id="leds">LED: нет обратной связи → состояние на экране</span>
+  <span class="last" id="last">—</span>
+</footer>
+
+<div class="overlay hidden" id="editor">
+  <div class="box">
+    <h3 id="ed-title">Контрол</h3>
+    <div class="grid">
+      <label>Действие
+        <select id="ed-target">
+          <option value="vm.gain">Voicemeeter · громкость</option>
+          <option value="vm.bus">Voicemeeter · шина (громкость)</option>
+          <option value="vm.mute">Voicemeeter · mute</option>
+          <option value="obs.volume">OBS · громкость источника</option>
+          <option value="obs.mute">OBS · mute источника</option>
+          <option value="obs.scene">OBS · сцена</option>
+          <option value="ha.brightness">Home Assistant · яркость</option>
+          <option value="ha.temp">Home Assistant · температура света</option>
+          <option value="ha.toggle">Home Assistant · переключить</option>
+          <option value="app.toggle-window">MidiDeck · окно поверх / в трей</option>
+          <option value="idler.press">Idler · внешняя кнопка</option>
+          <option value="idler.value">Idler · значение (переменная)</option>
+          <option value="log">Только в лог</option>
+        </select>
+      </label>
+      <label id="ed-arglabel">Объект
+        <select id="ed-argsel" style="display:none"></select>
+        <input id="ed-arg" list="arglist" placeholder="Strip[0] / Mic/Aux / light.kitchen">
+      </label>
+      <label>Минимум <input id="ed-min" type="number" step="0.1" value="-60"></label>
+      <label>Максимум <input id="ed-max" type="number" step="0.1" value="12"></label>
+      <label>Кривая
+        <select id="ed-curve">
+          <option value="lin">линейная</option>
+          <option value="sq">квадратичная</option>
+        </select>
+      </label>
+      <label>Режим
+        <select id="ed-mode">
+          <option value="abs">значение</option>
+          <option value="toggle">переключатель (для кнопок)</option>
+        </select>
+      </label>
+    </div>
+    <div class="hint2" id="ed-hint"></div>
+    <div class="actions">
+      <button class="primary" id="ed-save">Сохранить</button>
+      <button id="ed-del">Снять</button>
+      <button id="ed-cancel">Отмена</button>
+    </div>
+  </div>
+</div>
+
+<datalist id="arglist"></datalist>
+
+<script>
+  const STRIPS = ["MIC", "GAME", "MUS", "AUX", "DISC", "BROWSER", "VM A1", "VM A2", "DAW"];
+  const TRANSPORT = ["REC", "PLAY", "STOP", "START", "END", "LOOP"];
+
+  const COLORS = { vm: "#4cc2ff", obs: "#7ee787", ha: "#c792ea", idler: "#ffd166", log: "#8b98ab" };
+  const ARGS = {
+    "vm.gain": ["Strip[0]", "Strip[1]", "Strip[2]", "Strip[3]", "Strip[4]", "Strip[5]", "Strip[6]", "Strip[7]"],
+    "vm.bus": ["Bus[0]", "Bus[1]", "Bus[2]", "Bus[3]", "Bus[4]", "Bus[5]"],
+    "vm.mute": ["Strip[0]", "Strip[1]", "Strip[2]", "Strip[3]", "Strip[4]", "Strip[5]", "Strip[6]", "Strip[7]"],
+    "obs.volume": ["Mic/Aux", "Desktop Audio"],
+    "obs.mute": ["Mic/Aux", "Desktop Audio"],
+    "obs.scene": ["Сцена 1", "Сцена 2"],
+    "ha.brightness": ["light.living_room", "light.kitchen"],
+    "ha.temp": ["light.lampa1", "light.lampa2", "light.lampa3"],
+    "ha.toggle": ["light.living_room", "switch.pc"],
+    "log": ["test"]
+  };
+
+  const stripsEl = document.getElementById("strips");
+  const transportEl = document.getElementById("transport");
+  const targetsEl = document.getElementById("targets");
+  const editorEl = document.getElementById("editor");
+
+  const nodes = { fader: [], knob: [], btn: [] };
+  const keys = { fader: [], knob: [], btn: [] };
+  const assignments = {};
+  let editingControl = null;
+  let vmInfo = null;
+  let catalog = null;
+  let currentScene = "";
+
+  STRIPS.forEach((label, i) => {
+    const faderKey = "cc:" + (3 + i);
+    const knobKey = i < 8 ? "cc:" + (14 + i) : "cc:60";
+    const btnKey = "cc:" + (23 + i);
+
+    const el = document.createElement("div");
+    el.className = "strip";
+    el.innerHTML = `
+      <div class="num">${i + 1}</div>
+      <div class="knob" data-key="${knobKey}" title="${knobKey}"><div class="ptr"></div></div>
+      <div class="fader" data-key="${faderKey}" title="${faderKey}">
+        <div class="track"></div>
+        <div class="cap"></div>
+      </div>
+      <div class="btn" data-key="${btnKey}" title="${btnKey}"><div class="led"></div></div>
+      <div class="label">${label}</div>
+      <div class="badge" data-badge="${i}"></div>`;
+    stripsEl.appendChild(el);
+
+    nodes.knob.push(el.querySelector(".ptr"));
+    nodes.fader.push(el.querySelector(".cap"));
+    nodes.btn.push(el.querySelector(".btn"));
+    keys.fader.push(faderKey);
+    keys.knob.push(knobKey);
+    keys.btn.push(btnKey);
+
+    el.querySelectorAll("[data-key]").forEach(node => {
+      node.addEventListener("click", () => openEditor(node.dataset.key));
+    });
+  });
+
+  TRANSPORT.forEach((name, i) => {
+    const key = "cc:" + (44 + i);
+    const el = document.createElement("div");
+    el.className = "tbtn";
+    el.textContent = name;
+    el.dataset.key = key;
+    el.title = key;
+    el.addEventListener("click", () => openEditor(key));
+    transportEl.appendChild(el);
+  });
+
+  const cards = [
+    ["Voicemeeter", "#4cc2ff", "Remote API · dB и чтение состояния", ["фейдеры → Strip", "кнопки → mute"]],
+    ["OBS WebSocket v5", "#7ee787", "SetInputVolume / SetInputMute / сцены", ["фейдеры → громкость", "кнопки → mute"]],
+    ["Home Assistant", "#c792ea", "REST · light.turn_on + brightness_pct", ["крутилки → яркость"]],
+    ["Скрипты · WS", "#f778ba", "шина событий (в разработке)", ["кнопки → действия"]]
+  ];
+
+  cards.forEach(([title, acc, sub, chips]) => {
+    const el = document.createElement("div");
+    el.className = "card";
+    el.style.setProperty("--acc", acc);
+    el.innerHTML = `<h3>${title}</h3><div class="sub">${sub}</div>` +
+      chips.map(c => `<span class="chip">${c}</span>`).join("");
+    targetsEl.appendChild(el);
+  });
+
+  function setFader(i, v) { nodes.fader[i].style.bottom = (v * 100).toFixed(1) + "%"; }
+  function setKnob(i, v) { nodes.knob[i].style.transform = `translate(-50%,-100%) rotate(${(-135 + v * 270).toFixed(1)}deg)`; }
+  function setBtn(i, on) { nodes.btn[i].classList.toggle("on", on); }
+
+  let flashTimers = new Array(6).fill(0);
+  function pulseTransport(i) {
+    const el = transportEl.children[i];
+    el.classList.add("on");
+    clearTimeout(flashTimers[i]);
+    flashTimers[i] = setTimeout(() => el.classList.remove("on"), 220);
+  }
+
+  const lastEl = document.getElementById("last");
+  const rateEl = document.getElementById("rate");
+  let counter = 0;
+  setInterval(() => { rateEl.textContent = counter + " событий/с"; counter = 0; }, 1000);
+
+  function applyBatch(events) {
+    for (const ev of events) {
+      counter++;
+      const d1 = ev.data1;
+      if (ev.kind === "cc") {
+        if (d1 >= 3 && d1 <= 11) setFader(d1 - 3, ev.data2 / 127);
+        else if (d1 >= 14 && d1 <= 21) setKnob(d1 - 14, ev.data2 / 127);
+        else if (d1 === 60) setKnob(8, ev.data2 / 127);
+        else if (d1 >= 23 && d1 <= 31) setBtn(d1 - 23, ev.data2 >= 64);
+        else if (d1 >= 44 && d1 <= 49) pulseTransport(d1 - 44);
+        lastEl.textContent = `cc ${d1} = ${ev.data2}`;
+      }
+    }
+  }
+
+  function applyValues(values) {
+    Object.keys(values || {}).forEach(key => {
+      const v = values[key];
+      const m = /^cc:(\d+)$/.exec(key);
+      if (!m) return;
+      const d1 = parseInt(m[1], 10);
+      if (d1 >= 3 && d1 <= 11) setFader(d1 - 3, v / 127);
+      else if (d1 >= 14 && d1 <= 21) setKnob(d1 - 14, v / 127);
+      else if (d1 === 60) setKnob(8, v / 127);
+    });
+  }
+
+  function renderSceneHighlight() {
+    for (let i = 0; i < 6; i++) {
+      const key = "cc:" + (44 + i);
+      const rule = assignments[key];
+      transportEl.children[i].classList.toggle(
+        "active", !!(rule && rule.target === "obs.scene" && rule.arg === currentScene));
+    }
+    for (let i = 0; i < 9; i++) {
+      const key = keys.btn[i];
+      const rule = assignments[key];
+      stripsEl.children[i].querySelector(".btn").classList.toggle(
+        "active", !!(rule && rule.target === "obs.scene" && rule.arg === currentScene));
+    }
+  }
+
+  function shortAction(target) {
+    return {
+      "vm.gain": "громкость", "vm.bus": "шина", "vm.mute": "mute",
+      "obs.volume": "громкость", "obs.mute": "mute", "obs.scene": "сцена",
+      "ha.brightness": "яркость", "ha.temp": "температура", "ha.toggle": "переключение",
+      "app.toggle-window": "окно", "idler.press": "кнопка", "idler.value": "значение", "log": "лог"
+    }[target] || target;
+  }
+
+  function friendlyName(id) {
+    if (!id) return "";
+    const lists = catalog
+      ? [catalog.strips, catalog.buses, catalog.obsInputs, catalog.obsScenes, catalog.haEntities]
+      : [];
+    for (const list of lists) {
+      const hit = (list || []).find(x => x.id === id);
+      if (hit) return hit.label.split(" · ")[0];
+    }
+    return id;
+  }
+
+  function renderAssignments() {
+    for (let i = 0; i < 9; i++) {
+      const strip = stripsEl.children[i];
+      const fader = assignments[keys.fader[i]];
+      const acc = fader ? (COLORS[fader.target.split(".")[0]] || "#4cc2ff") : null;
+      strip.classList.toggle("assigned", !!fader);
+      if (acc) strip.style.setProperty("--acc", acc);
+      strip.querySelector(".label").textContent = fader ? friendlyName(fader.arg) : STRIPS[i];
+      strip.querySelector(".badge").textContent = fader ? shortAction(fader.target) : "";
+      strip.querySelector(".cap").style.background = acc || "#c9d4e3";
+      strip.querySelector(".ptr").style.background = acc || "#7d8ca3";
+      strip.querySelector(".btn").style.setProperty("--acc", acc || "#4cc2ff");
+    }
+    for (let i = 0; i < 6; i++) {
+      const key = "cc:" + (44 + i);
+      const rule = assignments[key];
+      transportEl.children[i].classList.toggle("assigned", !!rule);
+      transportEl.children[i].title = rule ? friendlyName(rule.arg) + " · " + shortAction(rule.target) : key;
+    }
+  }
+
+  function openEditor(key) {
+    editingControl = key;
+    const rule = assignments[key] || {};
+    document.getElementById("ed-title").textContent = "Назначение для " + key;
+    document.getElementById("ed-target").value = rule.target || "vm.gain";
+    document.getElementById("ed-arg").value = rule.arg || "";
+    document.getElementById("ed-min").value = rule.min !== undefined ? rule.min : -60;
+    document.getElementById("ed-max").value = rule.max !== undefined ? rule.max : 12;
+    document.getElementById("ed-curve").value = rule.curve || "lin";
+    document.getElementById("ed-mode").value = rule.mode || "abs";
+    updateArgList();
+    post({ type: "need-catalog" });
+    const selCount = document.getElementById("ed-argsel").options.length;
+    post({ type: "editor-open", control: key, target: document.getElementById("ed-target").value, options: selCount, catalog: !!catalog });
+    document.getElementById("ed-hint").textContent = rule.target
+      ? "Сейчас: " + rule.target + " " + (rule.arg || "")
+      : "Свободно";
+    editorEl.classList.remove("hidden");
+  }
+
+  function updateArgList() {
+    const target = document.getElementById("ed-target").value;
+    const argLabel = document.getElementById("ed-arglabel");
+    if (argLabel) argLabel.style.display = target === "app.toggle-window" ? "none" : "";
+    const list = document.getElementById("arglist");
+    list.innerHTML = "";
+    (ARGS[target] || []).forEach(a => {
+      const o = document.createElement("option");
+      o.value = a;
+      list.appendChild(o);
+    });
+    const presets = {
+      "vm.gain": [-60, 12], "vm.bus": [-60, 12], "vm.mute": [0, 1],
+      "obs.volume": [0, 1], "obs.mute": [0, 1], "obs.scene": [0, 1],
+      "ha.brightness": [0, 100], "ha.temp": [2000, 6500], "ha.toggle": [0, 1], "log": [0, 127]
+    }[target];
+    if (presets) {
+      document.getElementById("ed-min").value = presets[0];
+      document.getElementById("ed-max").value = presets[1];
+    }
+
+    const sel = document.getElementById("ed-argsel");
+    sel.innerHTML = "";
+    const items = optionsFor(target);
+    if (items.length > 0) {
+      items.forEach(item => {
+        const o = document.createElement("option");
+        o.value = item.id;
+        o.textContent = item.label;
+        sel.appendChild(o);
+      });
+      const current = document.getElementById("ed-arg").value;
+      if (current && items.some(i => i.id === current)) {
+        sel.value = current;
+      } else if (!current) {
+        sel.value = items[0].id;
+        document.getElementById("ed-arg").value = items[0].id;
+      } else {
+        sel.value = "";
+      }
+      sel.style.display = "";
+      sel.onchange = () => { document.getElementById("ed-arg").value = sel.value; };
+    } else {
+      sel.style.display = "none";
+    }
+  }
+
+  function optionsFor(target) {
+    if (catalog) {
+      if (target === "vm.bus") return catalog.buses || [];
+      if (target.indexOf("vm.") === 0) return catalog.strips || [];
+      if (target === "obs.scene") return catalog.obsScenes || [];
+      if (target.indexOf("obs.") === 0) return catalog.obsInputs || [];
+      if (target.indexOf("ha.") === 0) return catalog.haEntities || [];
+    }
+    return (ARGS[target] || []).map(v => ({ id: v, label: v }));
+  }
+
+  document.getElementById("ed-target").addEventListener("change", updateArgList);
+  document.getElementById("ed-cancel").addEventListener("click", () => editorEl.classList.add("hidden"));
+
+  document.getElementById("ed-save").addEventListener("click", () => {
+    if (!editingControl) return;
+    const rule = {
+      target: document.getElementById("ed-target").value,
+      arg: document.getElementById("ed-arg").value,
+      min: parseFloat(document.getElementById("ed-min").value),
+      max: parseFloat(document.getElementById("ed-max").value),
+      curve: document.getElementById("ed-curve").value,
+      mode: document.getElementById("ed-mode").value
+    };
+    post({ type: "assign", control: editingControl, rule });
+    editorEl.classList.add("hidden");
+  });
+
+  document.getElementById("ed-del").addEventListener("click", () => {
+    if (!editingControl) return;
+    post({ type: "unassign", control: editingControl });
+    editorEl.classList.add("hidden");
+  });
+
+  window.addEventListener("load", () => {
+    post({ type: "diag", w: window.innerWidth, h: window.innerHeight, dpr: window.devicePixelRatio });
+  });
+
+  function post(payload) {
+    if (window.chrome && window.chrome.webview) window.chrome.webview.postMessage(payload);
+  }
+
+  if (window.chrome && window.chrome.webview) {
+    window.chrome.webview.addEventListener("message", e => {
+      const msg = e.data;
+      if (!msg) return;
+      if (msg.type === "hello") {
+        document.getElementById("devname").textContent =
+          "вход: " + (msg.device || "не открыт") + " · коалесинг " + msg.coalesceMs + " мс";
+        document.getElementById("status").textContent = "MIDI: " + (msg.devices || []).join(", ");
+        document.getElementById("ports").textContent = "автозапуск: " + (msg.autostart ? "вкл" : "выкл");
+      } else if (msg.type === "state") {
+        if (msg.vm) vmInfo = msg.vm;
+        if (msg.catalog) catalog = msg.catalog;
+        if (msg.values) applyValues(msg.values);
+        Object.keys(assignments).forEach(k => delete assignments[k]);
+        (msg.routes || []).forEach(r => { if (r.control) assignments[r.control.toLowerCase()] = r; });
+        renderAssignments();
+        renderSceneHighlight();
+      } else if (msg.type === "open-editor") {
+        openEditor(msg.control || "cc:14");
+      } else if (msg.type === "catalog") {
+        catalog = msg.catalog;
+        if (catalog && catalog.currentScene) { currentScene = catalog.currentScene; renderSceneHighlight(); }
+        renderAssignments();
+        if (!editorEl.classList.contains("hidden")) updateArgList();
+      } else if (msg.type === "obs-scene") {
+        currentScene = msg.scene || "";
+        renderSceneHighlight();
+      } else if (msg.type === "restore") {
+        applyValues(msg.values || {});
+      } else if (msg.type === "batch") {
+        applyBatch(msg.events || []);
+      }
+    });
+  } else {
+    document.getElementById("devname").textContent = "мост WebView2 недоступен";
+  }
+</script>
+</body>
+</html>

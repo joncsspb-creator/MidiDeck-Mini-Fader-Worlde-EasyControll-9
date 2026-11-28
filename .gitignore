@@ -1,0 +1,18 @@
+﻿bin/
+obj/
+publish/
+out/
+.vs/
+*.user
+*.suo
+*.log
+*.pdb
+
+# Р»РѕРєР°Р»СЊРЅС‹Рµ РґР°РЅРЅС‹Рµ Рё РєСЌС€ Р±СЂР°СѓР·РµСЂР° вЂ” РЅРµ РєРѕРјРјРёС‚РёРј
+data/
+docs/edgeprof/
+docs/*.raw
+
+*.exe
+*-result.txt
+selftest.*.txt
