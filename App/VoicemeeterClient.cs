@@ -69,6 +69,33 @@ public sealed class VoicemeeterClient : IDisposable
     public bool IsLoggedIn => _loggedIn;
     public int Edition { get; private set; }
 
+    /// <summary>Проверка, что связь с запущенной Voicemeeter ещё жива.</summary>
+    public bool IsAlive()
+    {
+        if (!_loggedIn) return false;
+        try
+        {
+            int rc = VBVMR_GetVoicemeeterType(out _);
+            if (rc >= 0) return true;
+            Paths.Log($"vm: связь потеряна (rc={rc})");
+            _loggedIn = false;
+            return false;
+        }
+        catch
+        {
+            _loggedIn = false;
+            return false;
+        }
+    }
+
+    /// <summary>Сбросить сессию, чтобы войти заново (например, Voicemeeter перезапустили).</summary>
+    public void Reset()
+    {
+        if (!_loggedIn) return;
+        try { VBVMR_Logout(); } catch { }
+        _loggedIn = false;
+    }
+
     /// <summary>Сырой вызов VBVMR_Login без побочных эффектов — для диагностики.</summary>
     public int LoginRaw()
     {
@@ -90,6 +117,15 @@ public sealed class VoicemeeterClient : IDisposable
         try
         {
             int rc = VBVMR_Login();
+
+            // 1 = «ОК, но Voicemeeter не запущена» — это не успех, надо повторить позже
+            if (rc == 1)
+            {
+                _loggedIn = false;
+                message = "Voicemeeter не запущена";
+                return false;
+            }
+
             _loggedIn = rc >= 0;
             if (rc < 0)
             {

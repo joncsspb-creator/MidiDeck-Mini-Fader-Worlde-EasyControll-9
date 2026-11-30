@@ -230,15 +230,34 @@ public sealed class MainWindow : Window
 
     private async Task VmWatchAsync()
     {
+        var waiting = false;
         while (!_reallyExit)
         {
             await Task.Delay(5000);
-            if (_reallyExit) break;
-            if (!_cfg.Vm.Enabled || _vm.IsLoggedIn) continue;
+            if (_reallyExit || !_cfg.Vm.Enabled) continue;
+
+            if (_vm.IsLoggedIn && _vm.IsAlive())
+            {
+                waiting = false;
+                continue;
+            }
+
+            if (_vm.IsLoggedIn)
+            {
+                _vm.Reset();          // связь была и пропала: Voicemeeter перезапустили
+                Paths.Log("vm: сессия сброшена, пробую войти заново");
+            }
+
             if (_vm.TryLogin(out var info))
             {
+                waiting = false;
                 Paths.Log("vm: подключено — " + info);
                 await RestoreAsync();
+            }
+            else if (!waiting)
+            {
+                waiting = true;
+                Paths.Log("vm: Voicemeeter не запущена, ждём (проверка раз в 5 с)");
             }
         }
     }
