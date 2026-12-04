@@ -16,6 +16,7 @@ public sealed class VoicemeeterClient : IDisposable
 {
     private const string Dll = "VoicemeeterRemote64.dll";
     private bool _loggedIn;
+    private bool _session;
 
     private static readonly string[] CandidateDirs =
     {
@@ -69,14 +70,38 @@ public sealed class VoicemeeterClient : IDisposable
     public bool IsLoggedIn => _loggedIn;
     public int Edition { get; private set; }
 
-    /// <summary>Проверка, что связь с запущенной Voicemeeter ещё жива.</summary>
+    /// <summary>Сессия с DLL открыта (VM при этом может быть ещё не запущена).</summary>
+    public bool HasSession => _session;
+
+    /// <summary>Запущен ли сам процесс Voicemeeter (любой редакции).</summary>
+    public static bool VmProcessRunning()
+    {
+        foreach (var name in new[] { "voicemeeter8x64", "voicemeeter8", "voicemeeterpro", "voicemeeter", "voicemeeterbanana" })
+        {
+            try
+            {
+                if (System.Diagnostics.Process.GetProcessesByName(name).Length > 0) return true;
+            }
+            catch { }
+        }
+        return false;
+    }
+
+    /// <summary>Проверка, что запущенная Voicemeeter отвечает.</summary>
     public bool IsAlive()
     {
-        if (!_loggedIn) return false;
+        if (!_session || !_loggedIn) return false;
+        if (!VmProcessRunning())
+        {
+            _loggedIn = false;
+            return false;
+        }
+
         try
         {
             int rc = VBVMR_GetVoicemeeterType(out _);
             if (rc >= 0) return true;
+
             Paths.Log($"vm: связь потеряна (rc={rc})");
             _loggedIn = false;
             return false;
@@ -88,11 +113,13 @@ public sealed class VoicemeeterClient : IDisposable
         }
     }
 
-    /// <summary>Сбросить сессию, чтобы войти заново (например, Voicemeeter перезапустили).</summary>
+    /// <summary>
+    /// Сбросить локальное состояние сессии. Сам VBVMR_Logout не вызываем:
+    /// если Voicemeeter уже завершилась, он роняет процесс (access violation).
+    /// </summary>
     public void Reset()
     {
-        if (!_loggedIn) return;
-        try { VBVMR_Logout(); } catch { }
+        _session = false;
         _loggedIn = false;
     }
 
@@ -102,7 +129,8 @@ public sealed class VoicemeeterClient : IDisposable
         try
         {
             int rc = VBVMR_Login();
-            _loggedIn = rc >= 0;
+            _loggedIn = rc == 0;
+            _session = rc is 0 or 1 or -2;
             return rc;
         }
         catch (Exception ex)
@@ -116,23 +144,38 @@ public sealed class VoicemeeterClient : IDisposable
     {
         try
         {
-            int rc = VBVMR_Login();
-
-            // 1 = «ОК, но Voicemeeter не запущена» — это не успех, надо повторить позже
-            if (rc == 1)
+            // Пока процесса нет, Login бессмысленен: он открывает «мёртвую» сессию,
+            // после чего повторный вызов возвращает -2 до самого Logout.
+            if (!VmProcessRunning())
             {
+                _session = false;
                 _loggedIn = false;
                 message = "Voicemeeter не запущена";
                 return false;
             }
 
-            _loggedIn = rc >= 0;
-            if (rc < 0)
+            int rc = VBVMR_Login();
+
+            // Логаут здесь не вызываем ни при каких кодах: если Voicemeeter
+            // завершилась между проверкой процесса и вызовом, Logout роняет процесс.
+            if (rc == 1)
             {
-                message = $"VBVMR_Login rc={rc}";
-                Paths.Log("vm: " + message);
+                _session = false;
+                _loggedIn = false;
+                message = "Voicemeeter ещё не готова";
                 return false;
             }
+
+            _session = rc == 0;
+
+            if (rc != 0)
+            {
+                _loggedIn = false;
+                message = $"VBVMR_Login rc={rc}";
+                return false;
+            }
+
+            _loggedIn = true;
 
             VBVMR_GetVoicemeeterType(out var type);
             VBVMR_GetVoicemeeterVersion(out var version);
@@ -157,7 +200,7 @@ public sealed class VoicemeeterClient : IDisposable
 
     public bool TrySet(string parameter, float value)
     {
-        if (!_loggedIn) return false;
+        if (!_loggedIn || !VmProcessRunning()) return false;
         try
         {
             int rc = VBVMR_SetParameterFloat(parameter, value);
@@ -174,7 +217,7 @@ public sealed class VoicemeeterClient : IDisposable
     public bool TryGet(string parameter, out float value)
     {
         value = 0;
-        if (!_loggedIn) return false;
+        if (!_loggedIn || !VmProcessRunning()) return false;
         try
         {
             return VBVMR_GetParameterFloat(parameter, out value) >= 0;
@@ -188,7 +231,7 @@ public sealed class VoicemeeterClient : IDisposable
     public bool TryGetString(string parameter, out string value)
     {
         value = "";
-        if (!_loggedIn) return false;
+        if (!_loggedIn || !VmProcessRunning()) return false;
         try
         {
             var sb = new System.Text.StringBuilder(512);
@@ -202,16 +245,17 @@ public sealed class VoicemeeterClient : IDisposable
         }
     }
 
-    public bool IsDirty()    {
-        if (!_loggedIn) return false;
+    public bool IsDirty()
+    {
+        if (!_loggedIn || !VmProcessRunning()) return false;
         try { return VBVMR_IsParametersDirty() > 0; }
         catch { return false; }
     }
 
     public void Dispose()
     {
-        if (!_loggedIn) return;
-        try { VBVMR_Logout(); } catch { }
+        // Logout не вызываем: если Voicemeeter уже завершилась, он роняет процесс.
         _loggedIn = false;
+        _session = false;
     }
 }

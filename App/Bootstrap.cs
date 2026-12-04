@@ -66,8 +66,15 @@ public sealed class AppConfig
     public bool Autostart { get; set; }
     public bool StartMinimized { get; set; }
 
-    /// <summary>Восстанавливать позиции фейдеров/крутилок в адресатах при старте.</summary>
+    /// <summary>Восстанавливать позиции фейдеров/крутилок в интерфейсе при старте.</summary>
     public bool RestorePositions { get; set; } = true;
+
+    /// <summary>
+    /// Писать восстановленные позиции в устройства (Voicemeeter, OBS, HA).
+    /// По умолчанию выключено: Voicemeeter сам помнит громкости, и запись
+    /// сохранённых позиций при старте неожиданно меняет гейны.
+    /// </summary>
+    public bool RestoreIntoDevices { get; set; }
     public ObsSettings Obs { get; set; } = new();
     public HaSettings HomeAssistant { get; set; } = new();
     public VmSettings Vm { get; set; } = new();

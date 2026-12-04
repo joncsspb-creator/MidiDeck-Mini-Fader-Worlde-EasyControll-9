@@ -69,7 +69,19 @@ internal static class Program
         App.Paths.Log($"start args=[{string.Join(' ', args)}] root={App.Paths.Root}");
 
         // один экземпляр: второй просто будит окно первого
-        using var mutex = new System.Threading.Mutex(true, "MidiDeck.SingleInstance", out var isFirst);
+        var mutex = new System.Threading.Mutex(true, "MidiDeck.SingleInstance", out var isFirst);
+        var restart = Has("--restart");
+        if (!isFirst && restart)
+        {
+            // самовосстановление: ждём, пока прежний экземпляр завершится
+            for (var i = 0; i < 60 && !isFirst; i++)
+            {
+                Thread.Sleep(250);
+                try { mutex.Dispose(); } catch { }
+                mutex = new System.Threading.Mutex(true, "MidiDeck.SingleInstance", out isFirst);
+            }
+        }
+
         if (!isFirst)
         {
             try

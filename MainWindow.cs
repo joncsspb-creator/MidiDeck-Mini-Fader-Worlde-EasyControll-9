@@ -28,6 +28,12 @@ public sealed class MainWindow : Window
     private bool _restored;
     private readonly bool _startHidden;
     private bool _reallyExit;
+    private bool _vmHadConnection;
+    private DateTime _continuousReadyAt = DateTime.MinValue;
+    private DateTime _lastRestart = DateTime.MinValue;
+
+    /// <summary>Непрерывные контролы: фейдеры, крутилки (не кнопки и не транспорт).</summary>
+    private static bool IsContinuous(int cc) => cc is >= 3 and <= 11 || cc is >= 14 and <= 21 || cc == 60;
     private bool _webReady;
 
     public MainWindow(bool startHidden = false, EventWaitHandle? showEvent = null)
@@ -108,6 +114,7 @@ public sealed class MainWindow : Window
         _midi.Log += Paths.Log;
         _midi.Batch += OnBatch;
 
+        System.Windows.Application.Current.ShutdownMode = System.Windows.ShutdownMode.OnMainWindowClose;
         Loaded += async (_, _) => await InitAsync();
         Closing += OnClosing;
 
@@ -117,16 +124,25 @@ public sealed class MainWindow : Window
         {
             var thread = new Thread(() =>
             {
-                while (true)
+                while (!_reallyExit)
                 {
                     showEvent.WaitOne();
+                    if (_reallyExit) break;
+
                     Dispatcher.BeginInvoke(() =>
                     {
-                        Show();
-                        WindowState = WindowState.Normal;
-                        Topmost = true;
-                        Activate();
-                        Paths.Log("window: показано по повторному запуску");
+                        try
+                        {
+                            Show();
+                            WindowState = WindowState.Normal;
+                            Topmost = true;
+                            Activate();
+                            Paths.Log("window: показано по повторному запуску");
+                        }
+                        catch (Exception ex)
+                        {
+                            Paths.Log("window: показать не удалось — " + ex.Message);
+                        }
                     });
                 }
             })
@@ -140,8 +156,14 @@ public sealed class MainWindow : Window
         _midi.CoalesceMs = _cfg.CoalesceMs;
         if (!_midi.Open(_cfg.DeviceNameContains))
             Paths.Log("input not opened");
+        else
+            _continuousReadyAt = DateTime.UtcNow.AddMilliseconds(1500);
 
-        if (_vm.IsLoggedIn) await RestoreAsync();
+        if (_vm.IsLoggedIn)
+        {
+            LogVmGains();
+            await RestoreAsync();
+        }
         if (_cfg.Idler.Enabled) _ = _idler.EnsureConnectedAsync();
 
         try
@@ -228,37 +250,115 @@ public sealed class MainWindow : Window
         });
     }
 
+    /// <summary>Перезапуск самого приложения (единственный способ переоткрыть сессию VM).</summary>
+    private void RestartSelf(string why)
+    {
+        if ((DateTime.UtcNow - _lastRestart).TotalMinutes < 10)
+        {
+            Paths.Log("vm: перезапуск уже был недавно, жду дальше");
+            return;
+        }
+
+        _lastRestart = DateTime.UtcNow;
+        Paths.Log("vm: " + why + " — перезапускаю приложение");
+
+        try
+        {
+            var exe = Environment.ProcessPath ?? "";
+            var dll = System.Reflection.Assembly.GetEntryAssembly()?.Location ?? "";
+            var args = _startHidden ? "--restart --tray" : "--restart";
+
+            if (exe.EndsWith("dotnet.exe", StringComparison.OrdinalIgnoreCase) && dll.Length > 0)
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, $"\"{dll}\" {args}"));
+            else
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(exe, args));
+        }
+        catch (Exception ex)
+        {
+            Paths.Log("vm: перезапуск не удался — " + ex.Message);
+            return;
+        }
+
+        _reallyExit = true;
+        Dispatcher.BeginInvoke(() =>
+        {
+            try { Close(); } catch { }
+            System.Windows.Application.Current.Shutdown();
+        });
+    }
+
     private async Task VmWatchAsync()
     {
         var waiting = false;
+        var tick = 0;
+        DateTime? lostAt = null;
+
         while (!_reallyExit)
         {
             await Task.Delay(5000);
             if (_reallyExit || !_cfg.Vm.Enabled) continue;
+            tick++;
 
-            if (_vm.IsLoggedIn && _vm.IsAlive())
+            if (_vm.IsAlive())
             {
-                waiting = false;
+                lostAt = null;
+                if (waiting)
+                {
+                    waiting = false;
+                    Paths.Log("vm: Voicemeeter на связи");
+                    await RestoreAsync();
+                }
+                _vmHadConnection = true;
                 continue;
             }
 
-            if (_vm.IsLoggedIn)
+            if (!_vm.HasSession)
             {
-                _vm.Reset();          // связь была и пропала: Voicemeeter перезапустили
-                Paths.Log("vm: сессия сброшена, пробую войти заново");
+                // сессии нет — пробуем войти (внутри проверяется, запущен ли процесс)
+                if (_vm.TryLogin(out var info))
+                {
+                    waiting = false;
+                    lostAt = null;
+                    _vmHadConnection = true;
+                    Paths.Log("vm: подключено — " + info);
+                    await RestoreAsync();
+                }
+                else
+                {
+                    if (!waiting)
+                    {
+                        waiting = true;
+                        Paths.Log("vm: Voicemeeter не готова, ждём (проверка раз в 5 с)");
+                    }
+
+                    // Была рабочая связь, VM снова запущена, но DLL не пускает в этом
+                    // процессе (после потери сессии Login возвращает -1). Лечится только
+                    // перезапуском приложения.
+                    if (_vmHadConnection && VoicemeeterClient.VmProcessRunning())
+                    {
+                        lostAt ??= DateTime.UtcNow;
+                        if ((DateTime.UtcNow - lostAt.Value).TotalSeconds > 60)
+                        {
+                            RestartSelf("Voicemeeter не пускает в этом процессе");
+                            return;
+                        }
+                    }
+                }
+                continue;
             }
 
-            if (_vm.TryLogin(out var info))
-            {
-                waiting = false;
-                Paths.Log("vm: подключено — " + info);
-                await RestoreAsync();
-            }
-            else if (!waiting)
+            // Сессия открыта, но VM не отвечает — закрываем и войдём заново на следующем шаге.
+            _vm.Reset();
+            if (!waiting)
             {
                 waiting = true;
-                Paths.Log("vm: Voicemeeter не запущена, ждём (проверка раз в 5 с)");
+                lostAt ??= DateTime.UtcNow;
+                Paths.Log("vm: связь потеряна, переподключаюсь");
             }
+
+            if (tick % 12 == 0)
+                Paths.Log($"vm: ожидание — процесс={VoicemeeterClient.VmProcessRunning()} " +
+                          $"сессия={_vm.HasSession} логин={_vm.IsLoggedIn}");
         }
     }
 
@@ -268,8 +368,16 @@ public sealed class MainWindow : Window
         {
             foreach (var e in batch)
             {
+                // Сразу после открытия порта контроллер может прислать текущие позиции.
+                // Не считаем их действием пользователя: обновляем только состояние.
+                if (e.Kind == "cc" && IsContinuous(e.Data1) && DateTime.UtcNow < _continuousReadyAt)
+                {
+                    _state.SetControl($"cc:{e.Data1}", e.Data2);
+                    continue;
+                }
+
                 await _router.HandleAsync(e);
-                if (e.Kind == "cc" && (e.Data1 is >= 3 and <= 11 || e.Data1 is >= 14 and <= 21 || e.Data1 == 60))
+                if (e.Kind == "cc" && IsContinuous(e.Data1))
                     _state.SetControl($"cc:{e.Data1}", e.Data2);
             }
             foreach (var kv in _router.Toggles) _state.SetToggle(kv.Key, kv.Value);
@@ -348,22 +456,64 @@ public sealed class MainWindow : Window
         }
     }
 
+    /// <summary>Диагностика: что сейчас в Voicemeeter до каких-либо записей.</summary>
+    private void LogVmGains()
+    {
+        for (var i = 0; i < 8; i++)
+        {
+            if (_vm.TryGet($"Strip[{i}].Gain", out var g))
+                Paths.Log($"vm: Strip[{i}].Gain = {g:F2} dB");
+        }
+    }
+
+    /// <summary>Позиции контролов по фактическим громкостям Voicemeeter (обратное преобразование).</summary>
+    private Dictionary<string, int> VmPositions()
+    {
+        var result = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rule in _cfg.Routes)
+        {
+            if (rule.Target is not ("vm.gain" or "vm.bus")) continue;
+            if (!_vm.TryGet(rule.Arg + ".Gain", out var gain)) continue;
+
+            var span = rule.Max - rule.Min;
+            if (Math.Abs(span) < 0.001) continue;
+
+            var raw = (gain - rule.Min) / span * 127.0;
+            result[rule.Control] = (int)Math.Round(Math.Clamp(raw, 0, 127));
+        }
+        return result;
+    }
+
     private async Task RestoreAsync()
     {
         if (_restored) return;
         _restored = true;
-        if (_state.Controls.Count == 0) return;
 
-        Paths.Log($"restore: {_state.Controls.Count} позиций (restorePositions={_cfg.RestorePositions})");
+        // Позиции отдаём в интерфейс. Для контролов Voicemeeter берём фактические
+        // громкости из VM, а не сохранённые — иначе фейдеры на экране врут.
+        var values = new Dictionary<string, int>(_state.Controls, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in VmPositions()) values[kv.Key] = kv.Value;
+        if (values.Count > 0) Send(new { type = "restore", values });
+
+        if (!_cfg.RestorePositions || _state.Controls.Count == 0) return;
+
+        // А вот в устройства пишем только по явному разрешению: Voicemeeter сама
+        // помнит свои громкости, и запись сохранённых позиций при старте неожиданно
+        // меняет гейны (например, микрофон уезжает в −36 дБ).
+        if (!_cfg.RestoreIntoDevices)
+        {
+            Paths.Log($"restore: {_state.Controls.Count} позиций только в интерфейс (restoreIntoDevices=false)");
+            return;
+        }
+
+        Paths.Log($"restore: {_state.Controls.Count} позиций в устройства");
         foreach (var kv in _state.Controls)
         {
             var ev = ParseControl(kv.Key, kv.Value);
             if (ev is null) continue;
-            if (!_cfg.RestorePositions) continue;
             try { await _router.HandleAsync(ev); }
             catch (Exception ex) { Paths.Log($"restore {kv.Key} failed: {ex.Message}"); }
         }
-        Send(new { type = "restore", values = _state.Controls });
     }
 
     private static readonly JsonSerializerOptions JsonOpts = new()
