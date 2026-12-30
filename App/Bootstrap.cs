@@ -35,6 +35,8 @@ public static class Paths
     }
 
     public static string LogFile => Path.Combine(Root, "log.txt");
+    public static string WritesFile => Path.Combine(Root, "writes.log");
+    public static string MidiFile => Path.Combine(Root, "midi.log");
     public static string ConfigFile => Path.Combine(Root, "config.json");
     public static string StateFile => Path.Combine(Root, "state.json");
     public static string WebViewData => Path.Combine(Root, "webview");
@@ -45,12 +47,38 @@ public static class Paths
         Directory.CreateDirectory(Root);
     }
 
-    public static void Log(string message)
+    private static readonly object LogLock = new();
+    private const long MaxLogBytes = 8 * 1024 * 1024;
+
+    public static void Log(string message) => Write(LogFile, message);
+
+    /// <summary>Журнал всех записей в устройства (аудит).</summary>
+    public static void WriteLog(string message) => Write(WritesFile, message);
+
+    /// <summary>Журнал сырого MIDI-потока (для разбора глюков контроллера).</summary>
+    public static void MidiLog(string message) => Write(MidiFile, message);
+
+    private static void Write(string file, string message)
     {
         try
         {
             Ensure();
-            File.AppendAllText(LogFile, $"{DateTime.Now:HH:mm:ss.fff}  {message}{Environment.NewLine}");
+            var line = $"{DateTime.Now:HH:mm:ss.fff}  {message}{Environment.NewLine}";
+            lock (LogLock)
+            {
+                try
+                {
+                    if (File.Exists(file) && new FileInfo(file).Length > MaxLogBytes)
+                    {
+                        var old = file + ".1";
+                        if (File.Exists(old)) File.Delete(old);
+                        File.Move(file, old);
+                    }
+                }
+                catch { }
+
+                File.AppendAllText(file, line);
+            }
         }
         catch
         {
@@ -75,6 +103,10 @@ public sealed class AppConfig
     /// сохранённых позиций при старте неожиданно меняет гейны.
     /// </summary>
     public bool RestoreIntoDevices { get; set; }
+
+    /// <summary>Фильтр непрерывных контролов: мёртвая зона, стабильность, захват.</summary>
+    public GateSettings ControlFilter { get; set; } = new();
+
     public ObsSettings Obs { get; set; } = new();
     public HaSettings HomeAssistant { get; set; } = new();
     public VmSettings Vm { get; set; } = new();

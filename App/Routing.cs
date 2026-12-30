@@ -7,10 +7,10 @@ public sealed class RouteRule
     /// <summary>"cc:3", "cc1:3", "note:36"</summary>
     public string Control { get; set; } = "";
 
-    /// <summary>log | obs.volume | obs.mute | obs.scene | ha.brightness | ha.toggle</summary>
+    /// <summary>log | obs.volume | obs.mute | obs.scene | ha.brightness | ha.toggle | ha.temp | vm.gain | vm.bus | vm.mute | idler.press | idler.value | app.toggle-window</summary>
     public string Target { get; set; } = "log";
 
-    /// <summary>OBS input name or Home Assistant entity_id</summary>
+    /// <summary>OBS input name, Voicemeeter Strip[n]/Bus[n] or Home Assistant entity_id</summary>
     public string Arg { get; set; } = "";
 
     /// <summary>lin | sq (perceptual for volume/brightness)</summary>
@@ -40,22 +40,37 @@ public static class Transform
         => $"{r.Control} → {r.Target}({r.Arg}) = {Apply(value127 / 127.0, r.Curve, r.Min, r.Max):F3}";
 }
 
+/// <summary>
+/// Маршрутизация MIDI → устройства. Непрерывные контролы проходят через
+/// фильтр шума (ControlGate) и защиту от массового сбоя (BurstGuard).
+/// В Voicemeeter пишет только через VmService (один поток-владелец DLL).
+/// </summary>
 public sealed class Router : IDisposable
 {
     private readonly AppConfig _cfg;
     private readonly ObsClient _obs;
     private readonly HaClient _ha;
-    private readonly VoicemeeterClient _vm;
+    private readonly VmService? _vm;
     private readonly IdlerClient _idler;
     private volatile Dictionary<string, List<RouteRule>> _rules;
     private readonly Dictionary<string, bool> _toggleState = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _lastLog = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, DateTime> _lastMomentary = new(StringComparer.OrdinalIgnoreCase);
 
+    private readonly object _gateLock = new();
+    private readonly Dictionary<string, ControlGate> _gates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, long> _gateEpoch = new(StringComparer.OrdinalIgnoreCase);
+    private readonly BurstGuard _burst = new();
+    private long _epoch;
+    private bool _vmArmed;
+
+    private readonly Dictionary<string, int> _dropped = new(StringComparer.OrdinalIgnoreCase);
+    private long _lastDropLog;
+
     /// <summary>Кнопка попросила показать/спрятать окно приложения.</summary>
     public event Action? ToggleWindowRequested;
 
-    public Router(AppConfig cfg, ObsClient obs, HaClient ha, VoicemeeterClient vm, IdlerClient idler)
+    public Router(AppConfig cfg, ObsClient obs, HaClient ha, VmService? vm, IdlerClient idler)
     {
         _cfg = cfg;
         _obs = obs;
@@ -83,6 +98,14 @@ public sealed class Router : IDisposable
     public void Reload()
     {
         _rules = BuildRules(_cfg.Routes);
+        lock (_gateLock)
+        {
+            _gates.Clear();
+            _gateEpoch.Clear();
+            _vmArmed = false;
+            _epoch++;
+        }
+        if (_vm is { IsReady: true }) ArmVmGates();
         Paths.Log($"router: перезагружено, {_cfg.Routes.Count} правил");
     }
 
@@ -105,19 +128,162 @@ public sealed class Router : IDisposable
         return Array.Empty<RouteRule>();
     }
 
+    private static bool IsContinuous(int cc) => cc is >= 3 and <= 11 || cc is >= 14 and <= 21 || cc == 60;
+
+    private static bool IsVmTarget(string target) => target is "vm.gain" or "vm.bus";
+
+    private static bool IsGatedTarget(string target) =>
+        target is "vm.gain" or "vm.bus" or "obs.volume" or "ha.brightness" or "ha.temp" or "idler.value";
+
+    private int? ReadVmRaw(RouteRule rule)
+    {
+        if (_vm is null) return null;
+        if (!_vm.TryGet(rule.Arg + ".Gain", out var gain)) return null;
+        var span = rule.Max - rule.Min;
+        if (Math.Abs(span) < 0.001) return null;
+        var raw = (gain - rule.Min) / span * 127.0;
+        return (int)Math.Round(Math.Clamp(raw, 0, 127));
+    }
+
+    /// <summary>Вызывается, когда Voicemeeter подключилась: включаем захват для её фейдеров.</summary>
+    public void ArmVmGates()
+    {
+        if (_vm is null) return;
+        lock (_gateLock)
+        {
+            _epoch++;
+            _vmArmed = _vm.IsReady;
+            if (!_vmArmed) return;
+
+            foreach (var rule in _cfg.Routes)
+            {
+                if (!IsVmTarget(rule.Target)) continue;
+                var ctrl = rule.Key;
+                var raw = ReadVmRaw(rule);
+                if (raw is null) continue;
+
+                var gate = GetOrCreateGate(ctrl, rule);
+                gate.Arm(raw);
+                _gateEpoch[ctrl] = _epoch;
+                Paths.Log($"filter: {ctrl} → {rule.Arg}.Gain захват у позиции {raw} " +
+                          $"({Transform.Apply(raw.Value / 127.0, "lin", rule.Min, rule.Max):F2} дБ)");
+            }
+        }
+    }
+
+    public void OnVmLost()
+    {
+        lock (_gateLock)
+        {
+            _vmArmed = false;
+            _epoch++;
+        }
+    }
+
+    private ControlGate GetOrCreateGate(string ctrl, RouteRule rule)
+    {
+        if (_gates.TryGetValue(ctrl, out var existing)) return existing;
+        var settings = new GateSettings
+        {
+            Deadband = _cfg.ControlFilter.Deadband,
+            StabilityMs = _cfg.ControlFilter.StabilityMs,
+            MinIntervalMs = _cfg.ControlFilter.MinIntervalMs,
+            FastDelta = _cfg.ControlFilter.FastDelta,
+            PickupTolerance = _cfg.ControlFilter.PickupTolerance,
+            Pickup = _cfg.ControlFilter.Pickup && IsVmTarget(rule.Target)
+        };
+        var gate = new ControlGate(settings);
+        _gates[ctrl] = gate;
+        return gate;
+    }
+
+    private bool PassFilter(RouteRule rule, MidiEvent e, out int value)
+    {
+        value = e.Data2;
+        var ctrl = rule.Key;
+        var target = rule.Target.ToLowerInvariant();
+        if (!IsGatedTarget(target)) return true;
+
+        var now = Environment.TickCount64;
+
+        if (IsVmTarget(target))
+        {
+            if (_vm is null || !_cfg.Vm.Enabled) return false;
+            lock (_gateLock)
+            {
+                if (!_vmArmed || !_vm.IsReady) return false;
+                var gate = GetOrCreateGate(ctrl, rule);
+                if (_gateEpoch.GetValueOrDefault(ctrl) != _epoch)
+                {
+                    var raw = ReadVmRaw(rule);
+                    gate.Arm(raw);
+                    _gateEpoch[ctrl] = _epoch;
+                }
+                var send = gate.Feed(e.Data2, now);
+                if (send is null) { CountDrop(ctrl, target); return false; }
+                value = send.Value;
+                return true;
+            }
+        }
+
+        lock (_gateLock)
+        {
+            var gate = GetOrCreateGate(ctrl, rule);
+            if (_gateEpoch.GetValueOrDefault(ctrl) != _epoch)
+            {
+                gate.Arm(null);
+                _gateEpoch[ctrl] = _epoch;
+            }
+            var send = gate.Feed(e.Data2, now);
+            if (send is null) { CountDrop(ctrl, target); return false; }
+            value = send.Value;
+            return true;
+        }
+    }
+
+    private void CountDrop(string ctrl, string target)
+    {
+        var now = Environment.TickCount64;
+        lock (_dropsLock)
+        {
+            _dropped[ctrl] = _dropped.GetValueOrDefault(ctrl) + 1;
+            if (now - _lastDropLog < 10000) return;
+            _lastDropLog = now;
+            var text = string.Join(", ", _dropped.Select(kv => $"{kv.Key}×{kv.Value}"));
+            _dropped.Clear();
+            Paths.Log($"filter: отброшено шумовых/незахваченных событий: {text}");
+        }
+    }
+
+    private readonly object _dropsLock = new();
+
     public async Task HandleAsync(MidiEvent e)
     {
-        var rules = _rules;
-        List<RouteRule>? byNumber;
-        if (!rules.TryGetValue($"{e.Kind}:{e.Data1}", out byNumber) &&
-            !rules.TryGetValue($"{(e.Kind == "cc" ? "cc" + e.Channel : e.Kind)}:{e.Data1}", out byNumber))
-            return;
+        var rules = RulesForKey(e);
+        if (rules.Count == 0) return;
 
-        foreach (var rule in byNumber)
+        if (e.Kind == "cc" && IsContinuous(e.Data1))
         {
+            var ctrl = rules[0].Key;
+            var now = Environment.TickCount64;
+            if (_burst.ShouldSuppress(ctrl, e.Data2, now))
+            {
+                Paths.Log($"filter: {ctrl} подавлен guard (массовый сбой контроллера)");
+                return;
+            }
+        }
+
+        foreach (var rule in rules)
+        {
+            var value = e.Data2;
+            if (e.Kind == "cc" && IsContinuous(e.Data1))
+            {
+                if (!PassFilter(rule, e, out value)) continue;
+            }
+
             try
             {
-                await ApplyAsync(rule, e);
+                await ApplyAsync(rule, e, value);
             }
             catch (Exception ex)
             {
@@ -126,98 +292,112 @@ public sealed class Router : IDisposable
         }
     }
 
-    private async Task ApplyAsync(RouteRule rule, MidiEvent e)
+    private async Task ApplyAsync(RouteRule rule, MidiEvent e, int value)
     {
         switch (rule.Target.ToLowerInvariant())
         {
             case "vm.gain":
-                if (!_cfg.Vm.Enabled) return;
-                _vm.TrySet(rule.Arg + ".Gain", (float)Value(rule, e.Data2, -60, 12));
-                break;
-
             case "vm.bus":
-                if (!_cfg.Vm.Enabled) return;
-                _vm.TrySet(rule.Arg + ".Gain", (float)Value(rule, e.Data2, -60, 12));
+                if (!_cfg.Vm.Enabled || _vm is null) return;
+                {
+                    var db = (float)Value(rule, value, -60, 12);
+                    _vm.SetGain(rule.Arg + ".Gain", db);
+                    Paths.WriteLog($"{rule.Control} → {rule.Arg}.Gain = {db:F2} дБ (raw {value})");
+                }
                 break;
 
             case "vm.mute":
-                if (!_cfg.Vm.Enabled) return;
+                if (!_cfg.Vm.Enabled || _vm is null) return;
                 if (rule.Mode == "toggle")
                 {
-                    if (e.Data2 < 64) return;
+                    if (value < 64) return;
+                    if (!MomentaryAllowed(rule.Control)) return;
                     var vmKey = "vm-mute:" + rule.Arg;
                     _toggleState[vmKey] = !_toggleState.GetValueOrDefault(vmKey);
-                    _vm.TrySet(rule.Arg + ".Mute", _toggleState[vmKey] ? 1 : 0);
+                    _vm.SetMute(rule.Arg + ".Mute", _toggleState[vmKey]);
+                    Paths.WriteLog($"{rule.Control} → {rule.Arg}.Mute = {_toggleState[vmKey]}");
                 }
                 else
                 {
-                    _vm.TrySet(rule.Arg + ".Mute", e.Data2 >= 64 ? 1 : 0);
+                    _vm.SetMute(rule.Arg + ".Mute", value >= 64);
+                    Paths.WriteLog($"{rule.Control} → {rule.Arg}.Mute = {value >= 64}");
                 }
                 break;
 
             case "log":
-                LogThrottled(rule.Arg + rule.Control, Transform.Describe(rule, e.Data2));
+                LogThrottled(rule.Arg + rule.Control, Transform.Describe(rule, value));
                 break;
 
             case "app.toggle-window":
-                if (e.Data2 < 64) return;
+                if (value < 64) return;
                 if (!MomentaryAllowed(rule.Control)) return;
                 ToggleWindowRequested?.Invoke();
                 break;
 
             case "idler.press":
                 if (!_cfg.Idler.Enabled) return;
-                if (e.Data2 < 64) return;
+                if (value < 64) return;
                 if (!MomentaryAllowed(rule.Control)) return;
                 _ = _idler.PressAsync(rule.Arg);
                 break;
 
             case "idler.value":
                 if (!_cfg.Idler.Enabled) return;
-                _ = _idler.SetValueAsync(rule.Arg, Value(rule, e.Data2, 0, 1), e.Data2);
+                _ = _idler.SetValueAsync(rule.Arg, Value(rule, value, 0, 1), value);
                 break;
 
             case "obs.volume":
                 if (!_cfg.Obs.Enabled) return;
-                await _obs.SetVolumeAsync(rule.Arg, Transform.Apply(e.Data2 / 127.0, rule.Curve, 0, 1));
+                Paths.WriteLog($"{rule.Control} → obs.volume {rule.Arg} = {Transform.Apply(value / 127.0, rule.Curve, 0, 1):F3}");
+                await _obs.SetVolumeAsync(rule.Arg, Transform.Apply(value / 127.0, rule.Curve, 0, 1));
                 break;
 
             case "obs.mute":
                 if (!_cfg.Obs.Enabled) return;
-                if (e.Data2 < 64 && rule.Mode == "toggle") return;
+                if (value < 64 && rule.Mode == "toggle") return;
                 if (rule.Mode == "toggle")
                 {
+                    if (!MomentaryAllowed(rule.Control)) return;
                     var key = "mute:" + rule.Arg;
                     _toggleState[key] = !_toggleState.GetValueOrDefault(key);
                     await _obs.SetMuteAsync(rule.Arg, _toggleState[key]);
                 }
                 else
                 {
-                    await _obs.SetMuteAsync(rule.Arg, e.Data2 >= 64);
+                    await _obs.SetMuteAsync(rule.Arg, value >= 64);
                 }
                 break;
 
             case "obs.scene":
                 if (!_cfg.Obs.Enabled) return;
-                if (e.Data2 < 64) return;
+                if (value < 64) return;
+                if (!MomentaryAllowed(rule.Control)) return;
+                Paths.WriteLog($"{rule.Control} → obs.scene {rule.Arg}");
                 await _obs.SetSceneAsync(rule.Arg);
                 break;
 
             case "ha.brightness":
                 if (!_cfg.HomeAssistant.Enabled) return;
-                await _ha.SetBrightnessAsync(rule.Arg,
-                    (int)Math.Round(Transform.Apply(e.Data2 / 127.0, rule.Curve, 0, 100)));
+                {
+                    var pct = (int)Math.Round(Transform.Apply(value / 127.0, rule.Curve, 0, 100));
+                    Paths.WriteLog($"{rule.Control} → ha.brightness {rule.Arg} = {pct}%");
+                    await _ha.SetBrightnessAsync(rule.Arg, pct);
+                }
                 break;
 
             case "ha.temp":
                 if (!_cfg.HomeAssistant.Enabled) return;
-                await _ha.SetTempAsync(rule.Arg,
-                    (int)Math.Round(Value(rule, e.Data2, 2000, 6500)));
+                {
+                    var k = (int)Math.Round(Value(rule, value, 2000, 6500));
+                    Paths.WriteLog($"{rule.Control} → ha.temp {rule.Arg} = {k}K");
+                    await _ha.SetTempAsync(rule.Arg, k);
+                }
                 break;
 
             case "ha.toggle":
                 if (!_cfg.HomeAssistant.Enabled) return;
-                if (e.Data2 < 64) return;
+                if (value < 64) return;
+                if (!MomentaryAllowed(rule.Control)) return;
                 await _ha.ToggleAsync(rule.Arg);
                 break;
 

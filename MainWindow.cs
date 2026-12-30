@@ -18,7 +18,7 @@ public sealed class MainWindow : Window
     private readonly AppConfig _cfg = AppConfig.Load();
     private readonly ObsClient _obs;
     private readonly HaClient _ha;
-    private readonly VoicemeeterClient _vm;
+    private readonly VmService _vmService;
     private readonly IdlerClient _idler;
     private readonly Router _router;
     private readonly StateStore _state = StateStore.Load();
@@ -46,10 +46,9 @@ public sealed class MainWindow : Window
             Send(new { type = "obs-scene", scene });
         };
         _ha = new HaClient(_cfg.HomeAssistant);
-        _vm = new VoicemeeterClient();
-        if (_cfg.Vm.Enabled) _vm.TryLogin(out _);
+        _vmService = new VmService();
         _idler = new IdlerClient(_cfg.Idler);
-        _router = new Router(_cfg, _obs, _ha, _vm, _idler);
+        _router = new Router(_cfg, _obs, _ha, _vmService, _idler);
         _router.ToggleWindowRequested += ToggleWindow;
         _router.RestoreToggles(_state.Toggles);
         _ = VmWatchAsync();
@@ -159,9 +158,10 @@ public sealed class MainWindow : Window
         else
             _continuousReadyAt = DateTime.UtcNow.AddMilliseconds(1500);
 
-        if (_vm.IsLoggedIn)
+        if (_vmService.IsReady)
         {
             LogVmGains();
+            _router.ArmVmGates();
             await RestoreAsync();
         }
         if (_cfg.Idler.Enabled) _ = _idler.EnsureConnectedAsync();
@@ -176,9 +176,27 @@ public sealed class MainWindow : Window
             _web.CoreWebView2.Settings.AreDefaultContextMenusEnabled = false;
             _web.CoreWebView2.Settings.IsStatusBarEnabled = false;
             _web.CoreWebView2.WebMessageReceived += OnWebMessage;
+
+            // Падение браузерного движка не должно ронять приложение: ядро продолжает работать.
+            _web.CoreWebView2.ProcessFailed += (_, args) =>
+            {
+                try
+                {
+                    Paths.Log("webview: процесс упал — " + args.ProcessFailedKind + "; ядро продолжает работать");
+                    _webReady = false;
+                    Dispatcher.BeginInvoke(() =>
+                    {
+                        try { _web.Reload(); } catch { }
+                    });
+                }
+                catch { }
+            };
+
             _web.CoreWebView2.Navigate(new Uri(Paths.UiFile).AbsoluteUri);
             _web.NavigationCompleted += async (_, _) =>
             {
+                try
+                {
                 _webReady = true;
                 Send(new
                 {
@@ -216,6 +234,11 @@ public sealed class MainWindow : Window
                 _catalogTimer ??= new System.Timers.Timer(20000) { AutoReset = true };
                 _catalogTimer.Elapsed += (_, _) => _ = RefreshCatalogAsync();
                 _catalogTimer.Start();
+                }
+                catch (Exception ex)
+                {
+                    Paths.Log("ui: navigation handler failed — " + ex.Message);
+                }
             };
 
             if (_startHidden) Hide();
@@ -236,6 +259,17 @@ public sealed class MainWindow : Window
     private void OnBatch(IReadOnlyList<MidiEvent> batch)
     {
         _ = RouteAsync(batch);
+
+        if (batch.Count > 0)
+        {
+            try
+            {
+                Paths.MidiLog(string.Join(" ", batch.Select(x =>
+                    $"{x.Kind}{(x.Channel == 1 ? "" : x.Channel.ToString())}:{x.Data1}={x.Data2}")));
+            }
+            catch { }
+        }
+
         if (!_webReady) return;
         Send(new
         {
@@ -289,76 +323,36 @@ public sealed class MainWindow : Window
 
     private async Task VmWatchAsync()
     {
-        var waiting = false;
-        var tick = 0;
-        DateTime? lostAt = null;
+        var wasReady = false;
 
         while (!_reallyExit)
         {
-            await Task.Delay(5000);
-            if (_reallyExit || !_cfg.Vm.Enabled) continue;
-            tick++;
+            await Task.Delay(400);
+            if (_reallyExit) continue;
 
-            if (_vm.IsAlive())
+            var ready = _cfg.Vm.Enabled && _vmService.IsReady;
+
+            if (ready && !wasReady)
             {
-                lostAt = null;
-                if (waiting)
-                {
-                    waiting = false;
-                    Paths.Log("vm: Voicemeeter на связи");
-                    await RestoreAsync();
-                }
+                wasReady = true;
                 _vmHadConnection = true;
-                continue;
+                Paths.Log($"vm: готово к работе (type={_vmService.Edition})");
+                LogVmGains();
+                _router.ArmVmGates();
+                await RestoreAsync();
             }
-
-            if (!_vm.HasSession)
+            else if (!ready && wasReady)
             {
-                // сессии нет — пробуем войти (внутри проверяется, запущен ли процесс)
-                if (_vm.TryLogin(out var info))
-                {
-                    waiting = false;
-                    lostAt = null;
-                    _vmHadConnection = true;
-                    Paths.Log("vm: подключено — " + info);
-                    await RestoreAsync();
-                }
-                else
-                {
-                    if (!waiting)
-                    {
-                        waiting = true;
-                        Paths.Log("vm: Voicemeeter не готова, ждём (проверка раз в 5 с)");
-                    }
-
-                    // Была рабочая связь, VM снова запущена, но DLL не пускает в этом
-                    // процессе (после потери сессии Login возвращает -1). Лечится только
-                    // перезапуском приложения.
-                    if (_vmHadConnection && VoicemeeterClient.VmProcessRunning())
-                    {
-                        lostAt ??= DateTime.UtcNow;
-                        if ((DateTime.UtcNow - lostAt.Value).TotalSeconds > 60)
-                        {
-                            RestartSelf("Voicemeeter не пускает в этом процессе");
-                            return;
-                        }
-                    }
-                }
-                continue;
+                wasReady = false;
+                _router.OnVmLost();
+                Paths.Log("vm: ожидание Voicemeeter…");
             }
 
-            // Сессия открыта, но VM не отвечает — закрываем и войдём заново на следующем шаге.
-            _vm.Reset();
-            if (!waiting)
+            if (_vmService.NeedsRestart && (DateTime.UtcNow - _lastRestart).TotalMinutes >= 10)
             {
-                waiting = true;
-                lostAt ??= DateTime.UtcNow;
-                Paths.Log("vm: связь потеряна, переподключаюсь");
+                RestartSelf("Voicemeeter не пускает в этом процессе");
+                return;
             }
-
-            if (tick % 12 == 0)
-                Paths.Log($"vm: ожидание — процесс={VoicemeeterClient.VmProcessRunning()} " +
-                          $"сессия={_vm.HasSession} логин={_vm.IsLoggedIn}");
         }
     }
 
@@ -411,14 +405,14 @@ public sealed class MainWindow : Window
         {
             _catalog.Strips = Enumerable.Range(0, 8).Select(i => new CatalogItem(
                 $"Strip[{i}]",
-                _vm.TryGetString($"Strip[{i}].Label", out var l) && l.Length > 0
+                _vmService.TryGetString($"Strip[{i}].Label", out var l) && l.Length > 0
                     ? $"{l} ({i})"
                     : (i < 5 ? $"HW {i + 1}" : new[] { "VAIO", "AUX", "VAIO3" }[Math.Max(0, i - 5)]) + $" · Strip[{i}]"
             )).ToList();
 
             _catalog.Buses = Enumerable.Range(0, 8).Select(i => new CatalogItem(
                 $"Bus[{i}]",
-                (_vm.TryGetString($"Bus[{i}].Label", out var l) && l.Length > 0
+                (_vmService.TryGetString($"Bus[{i}].Label", out var l) && l.Length > 0
                     ? l
                     : (i < 5 ? $"A{i + 1}" : $"B{i - 4}")) + $" · Bus[{i}]"
             )).ToList();
@@ -461,7 +455,7 @@ public sealed class MainWindow : Window
     {
         for (var i = 0; i < 8; i++)
         {
-            if (_vm.TryGet($"Strip[{i}].Gain", out var g))
+            if (_vmService.TryGet($"Strip[{i}].Gain", out var g))
                 Paths.Log($"vm: Strip[{i}].Gain = {g:F2} dB");
         }
     }
@@ -473,7 +467,7 @@ public sealed class MainWindow : Window
         foreach (var rule in _cfg.Routes)
         {
             if (rule.Target is not ("vm.gain" or "vm.bus")) continue;
-            if (!_vm.TryGet(rule.Arg + ".Gain", out var gain)) continue;
+            if (!_vmService.TryGet(rule.Arg + ".Gain", out var gain)) continue;
 
             var span = rule.Max - rule.Min;
             if (Math.Abs(span) < 0.001) continue;
@@ -527,13 +521,22 @@ public sealed class MainWindow : Window
         {
             Dispatcher.BeginInvoke(() =>
             {
-                if (!_webReady) return;
-                _web.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(payload, JsonOpts));
+                try
+                {
+                    if (!_webReady) return;
+                    _web.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(payload, JsonOpts));
+                }
+                catch (Exception ex)
+                {
+                    // Интерфейс — не критичная часть: его падение не должно ронять ядро.
+                    _webReady = false;
+                    try { Paths.Log("ui: отправка не удалась — " + ex.Message); } catch { }
+                }
             });
         }
         catch (Exception ex)
         {
-            Paths.Log($"post failed: {ex.Message}");
+            try { Paths.Log($"post failed: {ex.Message}"); } catch { }
         }
     }
 
@@ -547,14 +550,14 @@ public sealed class MainWindow : Window
             strips = Enumerable.Range(0, 8).Select(i => new
             {
                 id = $"Strip[{i}]",
-                label = _vm.TryGetString($"Strip[{i}].Label", out var l) && l.Length > 0
+                label = _vmService.TryGetString($"Strip[{i}].Label", out var l) && l.Length > 0
                     ? l
                     : (i < 5 ? $"HW {i + 1}" : new[] { "VAIO", "AUX", "VAIO3" }[Math.Max(0, i - 5)])
             }).ToArray(),
             buses = Enumerable.Range(0, 8).Select(i => new
             {
                 id = $"Bus[{i}]",
-                label = _vm.TryGetString($"Bus[{i}].Label", out var l) && l.Length > 0
+                label = _vmService.TryGetString($"Bus[{i}].Label", out var l) && l.Length > 0
                     ? l
                     : (i < 5 ? $"A{i + 1}" : $"B{i - 4}")
             }).ToArray()
@@ -681,7 +684,7 @@ public sealed class MainWindow : Window
         try { _state.SavedAt = DateTime.Now; _state.Save(); } catch { }
         _idler.Dispose();
         _router.Dispose();
-        _vm.Dispose();
+        _vmService.Dispose();
         _midi.Dispose();
         _tray.Visible = false;
         System.Windows.Application.Current.Shutdown();

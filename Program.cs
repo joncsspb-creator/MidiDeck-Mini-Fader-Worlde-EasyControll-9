@@ -12,11 +12,23 @@ internal static class Program
         if (Has("--selftest"))
             return App.SelfTest.Run();
 
+        if (Has("--coretest"))
+            return App.CoreTests.Run();
+
         if (Has("--vmtest"))
             return App.VmTest.Run();
 
         if (Has("--vmparams"))
             return App.VmParams.Run();
+
+        var vmWatchIndex = Array.IndexOf(args, "--vmwatch");
+        if (vmWatchIndex >= 0)
+        {
+            var secs = vmWatchIndex + 1 < args.Length && int.TryParse(args[vmWatchIndex + 1], out var s) ? s : 60;
+            var outIdx = Array.IndexOf(args, "--out");
+            var outPath = outIdx >= 0 && outIdx + 1 < args.Length ? args[outIdx + 1] : null;
+            return App.VmWatchTest.Run(secs, outPath);
+        }
 
         if (Has("--obstest"))
             return App.ObsTest.Run();
